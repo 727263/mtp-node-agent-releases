@@ -13,8 +13,14 @@
 #   FAKETLS_DOMAIN PUBLIC_IP PANEL_ALLOW_IP LISTEN PREFIX
 #   SKIP_TZ=1 SKIP_FIREWALL=1 REPO_BIN RELEASES_REPO
 #   AGENT_NOFILE=65536 AGENT_MEM_PERCENT=70
-#   PORT_MIN=20000 PORT_MAX=50000
+#   PORT_MIN=20000 PORT_MAX=30000
 set -euo pipefail
+umask 077
+RELEASE_VERSION="0.4.0"
+RELEASE_SHA256="a1fdce611dcf7e07099b1212b55785ed732393ea237408ad2ec9ff2937980c91"
+ASSET="mtp-agent-linux-amd64"
+VERIFY_ONLY=0
+if [[ "${1:-}" == "--verify" ]]; then VERIFY_ONLY=1; fi
 
 # Capture CLI overrides before defaults / detect
 _EXPLICIT_PANEL_ALLOW_IP="${PANEL_ALLOW_IP-}"
@@ -33,7 +39,7 @@ SKIP_FIREWALL="${SKIP_FIREWALL:-0}"
 AGENT_NOFILE="${AGENT_NOFILE:-65536}"
 AGENT_MEM_PERCENT="${AGENT_MEM_PERCENT:-70}"
 PORT_MIN="${PORT_MIN:-20000}"
-PORT_MAX="${PORT_MAX:-50000}"
+PORT_MAX="${PORT_MAX:-30000}"
 
 info() { echo "[INFO] $*" >&2; }
 warn() { echo "[WARN] $*" >&2; }
@@ -47,7 +53,7 @@ systemctl_ok() {
     fi
     n=$((n + 1))
     if [[ "$n" -lt 3 ]]; then
-      warn "systemctl $* failed; retry ${n}/3..."
+      warn "systemctl $* 执行失败，重试 ${n}/3..."
       sleep 2
     fi
   done
@@ -55,24 +61,8 @@ systemctl_ok() {
 }
 
 start_service() {
-  if systemctl_ok daemon-reload && systemctl_ok enable --now "${SERVICE_NAME}"; then
-    return 0
-  fi
-  warn "systemd/dbus issue on this host; restarting dbus..."
-  systemctl restart dbus 2>/dev/null || true
-  sleep 2
-  if systemctl_ok daemon-reload && systemctl_ok enable --now "${SERVICE_NAME}"; then
-    return 0
-  fi
-  warn "Could not start via systemd. Run manually:"
-  warn "  systemctl daemon-reload && systemctl enable --now ${SERVICE_NAME}"
-  warn "  or: ${PREFIX}/bin/mtp-agent -config ${CFG}"
-  return 1
+  systemctl_ok daemon-reload && systemctl_ok enable "${SERVICE_NAME}" && systemctl_ok restart "${SERVICE_NAME}"
 }
-
-if [[ "$(id -u)" -ne 0 ]]; then
-  error "Please run as root"
-fi
 
 set_timezone_shanghai() {
   local target="Asia/Shanghai"
@@ -102,9 +92,6 @@ set_timezone_shanghai() {
   fi
 }
 
-set_timezone_shanghai
-
-mkdir -p "$PREFIX/bin" "$PREFIX/data"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 TMP_BIN=""
@@ -115,44 +102,32 @@ cleanup() {
 }
 trap cleanup EXIT
 
-pick_bin() {
-  local c
-  for c in \
-    "${REPO_BIN}" \
-    "${SCRIPT_DIR}/mtp-agent-linux-amd64" \
-    "${SCRIPT_DIR}/mtp-agent" \
-    "${SCRIPT_DIR}/bin/mtp-agent-linux-amd64" \
-    "./mtp-agent-linux-amd64" \
-    "./mtp-agent" \
-    "./bin/mtp-agent-linux-amd64"
-  do
-    if [[ -n "$c" && -f "$c" ]]; then
-      echo "$c"
-      return 0
-    fi
-  done
-  return 1
+fetch_release() {
+  local url="https://github.com/${RELEASES_REPO}/releases/download/v${RELEASE_VERSION}/${ASSET}"
+  TMP_BIN="$(mktemp /tmp/mtp-download-XXXXXX)"
+  info "下载 v${RELEASE_VERSION} 的 Linux AMD64 程序"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 -o "$TMP_BIN" "$url" || error "下载失败"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$TMP_BIN" "$url" || error "下载失败"
+  else
+    error "请先安装 curl 或 wget"
+  fi
+  SRC_BIN="$TMP_BIN"
 }
 
-download_bin() {
-  local url="https://github.com/${RELEASES_REPO}/releases/latest/download/mtp-agent-linux-amd64"
-  TMP_BIN="$(mktemp /tmp/mtp-agent-XXXXXX)"
-  info "Binary not found locally, downloading: ${url}"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "${TMP_BIN}" "${url}" || error "download failed"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "${TMP_BIN}" "${url}" || error "download failed"
-  else
-    error "curl or wget required"
-  fi
-  chmod +x "${TMP_BIN}"
-  echo "${TMP_BIN}"
+verify_binary() {
+  local actual
+  command -v sha256sum >/dev/null 2>&1 || error "请先安装 sha256sum"
+  actual="$(sha256sum "$SRC_BIN" | awk '{print $1}')"
+  [[ "$actual" == "${EXPECTED_SHA256:-$RELEASE_SHA256}" ]] || error "SHA-256 校验失败，请确认安装脚本与程序版本一致"
+  info "v${RELEASE_VERSION} 校验成功  $actual"
 }
 
 detect_public_ip() {
-  curl -4 -fsS --max-time 5 ifconfig.me 2>/dev/null \
-    || curl -4 -fsS --max-time 5 ip.sb 2>/dev/null \
-    || curl -4 -fsS --max-time 5 api.ipify.org 2>/dev/null \
+  curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null \
+    || curl -4 -fsS --max-time 5 https://ip.sb 2>/dev/null \
+    || curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
     || true
 }
 
@@ -193,21 +168,39 @@ yaml_get() {
     | sed -E "s/^${key}:[[:space:]]*//; s/^\"//; s/\"$//; s/^'//; s/'$//" || true
 }
 
-SRC_BIN="$(pick_bin || true)"
-if [[ -z "${SRC_BIN}" ]]; then
-  SRC_BIN="$(download_bin)"
+# Piped installs must not pick up unrelated files in the working directory.
+SRC_BIN="$REPO_BIN"
+if [[ -z "$SRC_BIN" && -n "${BASH_SOURCE[0]:-}" && -f "$SCRIPT_DIR/$ASSET" ]]; then
+  SRC_BIN="$SCRIPT_DIR/$ASSET"
 fi
-info "Using binary: ${SRC_BIN}"
-install -m 755 "${SRC_BIN}" "$PREFIX/bin/mtp-agent"
-
-if [[ -f "${SCRIPT_DIR}/VERSION" ]]; then
-  install -m 644 "${SCRIPT_DIR}/VERSION" "$PREFIX/VERSION"
-else
-  VER="$(curl -fsSL "https://raw.githubusercontent.com/${RELEASES_REPO}/main/VERSION" 2>/dev/null || true)"
-  echo "${VER:-0.2.6}" >"$PREFIX/VERSION"
+if [[ -z "$SRC_BIN" ]]; then fetch_release; fi
+verify_binary
+if [[ "$VERIFY_ONLY" == 1 ]]; then exit 0; fi
+[[ "$(id -u)" == 0 ]] || error "请以 root 身份运行"
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || error "此安装包仅支持 Linux AMD64"
+CFG="$PREFIX/config.yaml"
+if [[ -f "$CFG" ]]; then
+  LISTEN="$(yaml_get "$CFG" listen)"
+  LISTEN="${LISTEN:-:9100}"
+  FAKETLS_DOMAIN="$(yaml_get "$CFG" faketls_domain)"
+  PORT_MIN="$(yaml_get "$CFG" port_min)"
+  PORT_MAX="$(yaml_get "$CFG" port_max)"
+  PORT_MIN="${PORT_MIN:-20000}"
+  PORT_MAX="${PORT_MAX:-30000}"
 fi
-
 PANEL_PORT="$(panel_port_from_listen)"
+[[ "$PORT_MIN" =~ ^[1-9][0-9]{0,4}$ && "$PORT_MAX" =~ ^[1-9][0-9]{0,4}$ ]] || error "端口必须为有效整数"
+(( PORT_MIN <= PORT_MAX && PORT_MAX <= 65535 )) || error "请检查起始端口和结束端口"
+(( PANEL_PORT < PORT_MIN || PANEL_PORT > PORT_MAX )) || error "端口范围不能包含管理端口"
+set_timezone_shanghai
+mkdir -p "$PREFIX/bin" "$PREFIX/data"
+if [[ -f "$PREFIX/bin/mtp-agent" ]]; then
+  install -m 755 "$PREFIX/bin/mtp-agent" "$PREFIX/bin/mtp-agent.bak"
+fi
+install -m 755 "$SRC_BIN" "$PREFIX/bin/mtp-agent.new"
+mv -f "$PREFIX/bin/mtp-agent.new" "$PREFIX/bin/mtp-agent"
+printf '%s\n' "$RELEASE_VERSION" >"$PREFIX/VERSION"
+
 
 # Resolve public IP: explicit CLI > auto-detect (panel_allow_ip is NOT set at install; use panel Settings)
 if [[ -z "${_EXPLICIT_PUBLIC_IP}" ]]; then
@@ -222,15 +215,14 @@ else
   PANEL_ALLOW_IP=""
 fi
 
-CFG="$PREFIX/config.yaml"
 FRESH_INSTALL=0
 API_TOKEN=""
 PANEL_PASS=""
 
 if [[ ! -f "$CFG" ]]; then
   FRESH_INSTALL=1
-  API_TOKEN="$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | xxd -p)"
-  PANEL_PASS="$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | xxd -p)"
+  API_TOKEN="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | xxd -p -c 32)"
+  PANEL_PASS="$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | xxd -p)"
   cat >"$CFG" <<EOF
 listen: "${LISTEN}"
 api_token: "${API_TOKEN}"
@@ -247,20 +239,8 @@ tolerate_skew_sec: 30
 EOF
   chmod 600 "$CFG"
 else
-  info "Keep existing config: $CFG"
-  if ! grep -qE '^tolerate_skew_sec:' "$CFG"; then
-    echo "tolerate_skew_sec: 30" >>"$CFG"
-    info "Added tolerate_skew_sec: 30"
-  fi
-  if grep -qE '^concurrency:[[:space:]]*(0|128)[[:space:]]*$' "$CFG"; then
-    sed -i.bak -E 's/^concurrency:[[:space:]]*(0|128)[[:space:]]*$/concurrency: 4096/' "$CFG"
-    rm -f "${CFG}.bak"
-    info "Updated concurrency 128/0 → 4096"
-  elif ! grep -qE '^concurrency:' "$CFG"; then
-    echo "concurrency: 4096" >>"$CFG"
-    info "Added concurrency: 4096"
-  fi
-
+  info "沿用已有配置和机器人令牌 $CFG"
+  chmod 600 "$CFG"
   # public_ip: CLI overrides; else fill if empty
   if [[ -n "${_EXPLICIT_PUBLIC_IP}" ]]; then
     yaml_set "$CFG" "public_ip" "${_EXPLICIT_PUBLIC_IP}"
@@ -286,10 +266,6 @@ else
     fi
   fi
 
-  cur_min="$(yaml_get "$CFG" "port_min")"
-  cur_max="$(yaml_get "$CFG" "port_max")"
-  [[ -n "${cur_min}" ]] && PORT_MIN="${cur_min}"
-  [[ -n "${cur_max}" ]] && PORT_MAX="${cur_max}"
 fi
 
 if [[ -n "${PUBLIC_IP}" ]]; then
@@ -455,27 +431,25 @@ open_firewall() {
 
 open_firewall
 
-start_service || true
-systemctl --no-pager --full status "${SERVICE_NAME}" 2>/dev/null || true
+start_service || error "服务启动失败，请检查 journalctl -u $SERVICE_NAME"
+sleep 1
+systemctl is-active --quiet "$SERVICE_NAME" || error "节点未能启动，请检查 journalctl -u $SERVICE_NAME"
 
 SHOW_IP="${PUBLIC_IP:-YOUR_IP}"
 echo
-if [[ "${FRESH_INSTALL}" -eq 1 ]]; then
-  echo "==== MTP Node Agent installed ===="
-  echo "Panel: http://${SHOW_IP}:${PANEL_PORT}/panel/"
-  echo "User: admin"
-  echo "Pass: ${PANEL_PASS}"
-  echo "API Token: ${API_TOKEN}"
+if [[ "$FRESH_INSTALL" == 1 ]]; then
+  echo "==== MTP 普通版 v$RELEASE_VERSION 安装完成 ===="
+  echo "管理用户名  admin"
+  echo "管理密码  $PANEL_PASS"
+  echo "机器人 1 访问令牌  $API_TOKEN"
 else
-  echo "==== MTP Node Agent updated ===="
-  echo "Panel: http://${SHOW_IP}:${PANEL_PORT}/panel/"
+  echo "==== MTP 普通版 v$RELEASE_VERSION 更新完成，已保留原配置 ===="
 fi
-echo "Public IP: ${SHOW_IP}"
-echo "Panel allow IP: ${PANEL_ALLOW_IP:-'(none — configure in panel Settings)'}"
-echo "FakeTLS: ${FAKETLS_DOMAIN}"
-echo "MTP ports: ${PORT_MIN}-${PORT_MAX}"
-echo "Limits: NOFILE=${AGENT_NOFILE} MEM%=${AGENT_MEM_PERCENT}"
-echo "Config: ${CFG}"
-echo "Optional CLI: PANEL_ALLOW_IP=1.2.3.4 bash install.sh"
-echo "Locked out? SSH in, set panel_allow_ip: \"\" in ${CFG}, restart ${SERVICE_NAME}"
-echo "Done."
+echo "管理面板  http://$SHOW_IP:$PANEL_PORT/panel/"
+echo "机器人节点地址  http://$SHOW_IP:$PANEL_PORT"
+echo "机器人 1 起始端口  $PORT_MIN"
+echo "机器人 1 结束端口  $PORT_MAX"
+echo "面板允许来源  ${PANEL_ALLOW_IP:-未限制，请在设置中添加管理员和机器人服务器的出口 IP}"
+echo "配置文件  $CFG"
+echo "需要接入更多机器人时，请在管理面板的「机器人管理」中添加。"
+echo "请核对每台机器人的端口范围和云安全组。"
